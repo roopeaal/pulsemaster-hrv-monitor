@@ -1,0 +1,19 @@
+# macOS
+.DS_Store
+
+# Python / tooling
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# IDEs
+.idea/
+.vscode/
+
+# Local virtual environments
+venv/
+.venv/
+
+# Pico / build artifacts
+*.uf2
+*.mpy
