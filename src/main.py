@@ -5,7 +5,10 @@ from fifo import Fifo
 import utime
 import array
 
-# GPIO PINS
+# Hardware setup
+#
+# PulseMaster reads the pulse sensor through ADC0, shows the menu/results on
+# a 128x64 SSD1306 OLED, and uses a rotary encoder for menu navigation.
 adc = ADC(26)
 i2c = I2C(1, scl=Pin(15), sda=Pin(14))
 oled = SSD1306_I2C(128, 64, i2c)
@@ -16,7 +19,12 @@ rot_push = Pin(12, mode=Pin.IN, pull=Pin.PULL_UP)
 rot_a = Pin(10, mode=Pin.IN, pull=Pin.PULL_UP)
 rot_b = Pin(11, mode=Pin.PULL_UP)
 
-# Variables
+# Runtime state
+#
+# mode:
+#   0 = menu
+#   1 = live heart-rate measurement
+#   2 = 30-second HRV analysis
 samplerate = 250
 samples = Fifo(32)
 mode = 0
@@ -24,9 +32,12 @@ current_option = 0
 pressed_once = False
 menu_options = ["Measure HR", "HRV Analysis"]
 menu_length = len(menu_options)
-brightness = 0  # Initialize brightness
+brightness = 0
 
-# HRV Calculation Functions
+# HRV calculation helpers
+#
+# PPI means pulse-to-pulse interval in milliseconds. The HRV metrics are
+# calculated from the collected PPI values after a measurement window.
 def meanPPI_calculator(data):
     return round(sum(data) / len(data))
 
@@ -46,21 +57,24 @@ def calculate_metrics(PPI_array):
     sdnn = SDNN_calculator(PPI_array, mean_ppi)
     return mean_hr, mean_ppi, rmssd, sdnn
 
-# Function to read ADC
+# Timer callback
+#
+# The PIO timer calls this at 250 Hz. Keep it tiny: read one ADC sample and
+# push it into the FIFO so heavier processing can happen in the main loop.
 def read_adc(tid):
     x = adc.read_u16()
     samples.put(x)
 
-# Function to display welcome message
 def welcome_text():
+    # Short boot screen shown before the menu starts.
     oled.fill(0)
     oled.text("Welcome to", 26, 17, 1)
     oled.text("Pulsemaster", 22, 27, 1)
     oled.show()
     utime.sleep_ms(3750)
 
-# Function to display menu options
 def display_menu():
+    # Redraw the whole small menu. The selected row is marked with ">".
     oled.fill(0)
     for i in range(menu_length):
         if i == current_option:
@@ -68,8 +82,8 @@ def display_menu():
         oled.text(f"{i + 1}. {menu_options[i]}", 8, i * 10 + 20, 1)
     oled.show()
 
-# Rotary encoder interrupt handler
 def encoder_interrupt(pin):
+    # Only allow menu navigation while the device is not measuring.
     global current_option
     if mode == 0:
         if rot_a.value() != rot_b.value():
@@ -78,11 +92,14 @@ def encoder_interrupt(pin):
             current_option = (current_option - 1) % menu_length
         display_menu()
 
-# Button interrupt handler
+# Button debounce state. This prevents one physical press from being handled
+# as several quick mode changes.
 DEBOUNCE_DELAY = 200
 last_change_time = utime.ticks_ms()
 
 def button_interrupt(pin):
+    # The button starts the selected menu mode. During measurements, stop
+    # handling is done inside the measurement loop to keep flow predictable.
     global mode, last_change_time, pressed_once
     current_time = utime.ticks_ms()
     current_state = rot_push.value()
@@ -99,6 +116,7 @@ def button_interrupt(pin):
         pressed_once = False
 
 def wait_for_start_message():
+    # Give the user a deliberate start point before sensor data collection.
     oled.fill(0)
     lines = [
         "Start",
@@ -119,16 +137,20 @@ def wait_for_start_message():
 
 def measure_hr():
     global mode, last_display_time
-    last_display_time = utime.ticks_ms()  # Initialize `last_display_time`
+    last_display_time = utime.ticks_ms()
 
     oled.fill(0)
     oled.text("Measuring...", 20, 20, 1)
     oled.show()
     utime.sleep(2)
 
+    # Rolling average buffer used as a simple adaptive baseline for detecting
+    # pulse peaks from the raw ADC signal.
     avg_size = 128
     buffer = [0] * avg_size
 
+    # The ADC is sampled at 250 Hz, but the OLED is updated much less often so
+    # display drawing does not dominate the measurement loop.
     disp_div = samplerate // 25
     disp_count = 0
     capture_length = samplerate * 60
@@ -146,6 +168,7 @@ def measure_hr():
     previous_index = 0
     PPI_array = []
 
+    # Start fixed-rate sampling. read_adc() fills the FIFO from the timer ISR.
     tmr = Timer(freq=samplerate, callback=read_adc)
 
     while capture_count < capture_length and mode == 1:
@@ -157,6 +180,8 @@ def measure_hr():
                 disp_count = 0
                 current_time = utime.ticks_ms()
                 if utime.ticks_diff(current_time, last_display_time) >= 5000:
+                    # Show a refreshed BPM estimate every five seconds once at
+                    # least one interval has been detected.
                     oled.fill(0)
                     if len(PPI_array) > 0:
                         mean_PPI = sum(PPI_array) / len(PPI_array)
@@ -182,6 +207,8 @@ def measure_hr():
 
                     last_display_time = current_time
 
+            # Maintain a circular moving-average buffer for the signal
+            # baseline. Peak detection starts only after the buffer has filled.
             buffer[index] = x
             capture_count += 1
             index += 1
@@ -195,6 +222,11 @@ def measure_hr():
                 old_sample = 0
             sample_sum = sample_sum + x - old_sample
 
+            # Basic peak detection:
+            # - a sample must rise above the moving average by 5%
+            # - the highest sample in that above-threshold region is treated
+            #   as the pulse peak
+            # - intervals that are too short for max_bpm are ignored
             sample_avg = sample_sum / avg_size if subtract_old_sample else 0
             if x > sample_avg * 1.05:
                 if x > sample_peak:
@@ -210,6 +242,8 @@ def measure_hr():
                 sample_peak = 0
 
         if not rot_push.value():
+            # Let the user stop live HR measurement without waiting for the
+            # full 60-second capture window.
             mode = 0
             led_onboard.value(1)
             utime.sleep(0.15)
@@ -218,16 +252,19 @@ def measure_hr():
 
     tmr.deinit()
 
+    # Clear any samples that arrived just before the timer was stopped.
     while not samples.empty():
         samples.get()
 
 def perform_hrv_analysis():
     global PPI_array, brightness
     PPI_array = []
+    # x/y coordinates are used for the simple scrolling waveform display.
     x1 = -1
     y1 = 32
     avg_size = 128
     buffer = array.array('H',[0]*avg_size)
+    # m0 is a slowly moving baseline for drawing the pulse waveform.
     m0 = 65535 / 2
     a = 1 / 10
     disp_div = samplerate // 25
@@ -246,6 +283,9 @@ def perform_hrv_analysis():
     interval_ms = 0
     tmr = Timer(freq=samplerate, callback=read_adc)
     start_time = utime.time()
+
+    # HRV mode collects a fixed 30-second sample window, then calculates the
+    # summary metrics from detected pulse-to-pulse intervals.
     while capture_count < capture_length:
         if not samples.empty():
             x = samples.get()
@@ -253,6 +293,8 @@ def perform_hrv_analysis():
 
             if disp_count >= disp_div:
                 disp_count = 0
+                # Smooth the baseline before mapping raw ADC values into the
+                # small OLED waveform area.
                 m0 = (1 - a) * m0 + a * x
                 y2 = int(32 * (m0 - x) / 14000 + 35)
                 y2 = max(10, min(53, y2))
@@ -279,6 +321,9 @@ def perform_hrv_analysis():
             if subtract_old_sample:
                 sample_avg = sample_sum / avg_size
                 sample_val = x
+                # This mode uses stricter interval validation than live HR:
+                # extremely long gaps reset the previous peak, and weak peaks
+                # are rejected relative to the earlier accepted peak.
                 if sample_val > (sample_avg * 1.05):
                     if sample_val > sample_peak:
                         sample_peak = sample_val
@@ -297,17 +342,21 @@ def perform_hrv_analysis():
                                         interval_ms = int(interval * 1000 / samplerate)
                                         PPI_array.append(interval_ms)
                                         brightness = 5
-                                        led21.duty_u16(1000)  # Set maximum brightness
+                                        led21.duty_u16(1000)
                                     previous_peak = sample_peak
                                     previous_index = sample_index
                     sample_peak = 0
 
+            # Fade the external LED after a detected beat to give immediate
+            # visual feedback without blocking the sampling loop.
             if brightness > 0:
                 brightness -= 1
                 led21.duty_u16(brightness * 13000)
             else:
                 led21.duty_u16(0)
 
+            # Update the circular buffer after the current sample has been
+            # processed so the old value can still be subtracted correctly.
             buffer[index] = x
             capture_count += 1
             index += 1
@@ -318,6 +367,8 @@ def perform_hrv_analysis():
     tmr.deinit()
 
     if len(PPI_array) >= 3:
+        # At least three intervals are required before the HRV metrics are
+        # meaningful enough to show instead of an error message.
         mean_PPI = meanPPI_calculator(PPI_array)
         mean_HR = meanHR_calculator(mean_PPI)
         SDNN = SDNN_calculator(PPI_array, mean_PPI)
@@ -336,10 +387,13 @@ def perform_hrv_analysis():
     while rot_push.value():
         utime.sleep(0.1)
 
+# Register hardware interrupts after all handlers are defined.
 welcome_text()
 rot_push.irq(trigger=Pin.IRQ_FALLING | Pin.IRQ_RISING, handler=button_interrupt)
 rot_a.irq(trigger=Pin.IRQ_RISING | Pin.IRQ_FALLING, handler=encoder_interrupt)
 
+# Main application loop. The selected mode decides which screen/function owns
+# the device until it returns back to the menu.
 while True:
     if mode == 0:
         display_menu()
@@ -350,4 +404,3 @@ while True:
         wait_for_start_message()
         perform_hrv_analysis()
         mode = 0
-
